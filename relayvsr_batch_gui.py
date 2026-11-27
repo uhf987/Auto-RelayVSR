@@ -506,6 +506,14 @@ def _make_root():
             return TkinterDnD.Tk()
         except Exception:
             globals()["HAS_DND"] = False
+            # the failed TkinterDnD.Tk() already created a window: close it
+            # so no stray empty "tk" window is left behind
+            try:
+                if tk._default_root is not None:
+                    tk._default_root.destroy()
+                    tk._default_root = None
+            except Exception:
+                pass
     return tk.Tk()
 
 

@@ -103,6 +103,11 @@ if "%AUTO_DATA%"=="1" (
   )
 )
 
+rem --- tkinterdnd2 yerel dosyalari (surukle-birak) ---
+set "DND="
+for /f "delims=" %%I in ('%PY% -c "import tkinterdnd2,os;print(os.path.dirname(tkinterdnd2.__file__))" 2^>nul') do set "DND=%%I"
+if defined DND if exist "!DND!\tkdnd" set "EXTRA_OPTS=!EXTRA_OPTS! --include-data-dir="!DND!\tkdnd=tkinterdnd2\tkdnd""
+
 rem --- Surum bilgisi (antivirus yanlis alarmini azaltmaya yardim eder) ---
 set "VERARGS=--file-version=%VERSION% --product-version=%VERSION% --product-name="%APPNAME%" --file-description="%APPNAME%""
 if defined COMPANY set "VERARGS=!VERARGS! --company-name="!COMPANY!""
