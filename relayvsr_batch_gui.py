@@ -498,7 +498,31 @@ class App:
         self.root.after(300, self.poll)
 
 
+def _make_root():
+    # tkinterdnd2 needs its native tkdnd files; if they are missing in a
+    # compiled build, fall back to a normal window instead of crashing.
+    if HAS_DND:
+        try:
+            return TkinterDnD.Tk()
+        except Exception:
+            globals()["HAS_DND"] = False
+    return tk.Tk()
+
+
 if __name__ == "__main__":
-    root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
-    App(root)
-    root.mainloop()
+    try:
+        root = _make_root()
+        App(root)
+        root.mainloop()
+    except Exception:
+        import traceback
+        err = traceback.format_exc()
+        try:
+            with open(os.path.join(BASE, "crash.log"), "w", encoding="utf-8") as f:
+                f.write(err)
+        except Exception:
+            pass
+        try:
+            messagebox.showerror("Error", err[-1500:])
+        except Exception:
+            pass
