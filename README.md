@@ -76,10 +76,3 @@ memory than an 8 GB GPU has. Tips:
 - Splitting uses `-c copy` (no re-encoding), so cuts happen at keyframes and chunk
   lengths are approximate.
 - Progress inside a chunk is an estimate based on the previous chunks' duration.
-
-## Building the exe
-
-Put `utility_relayvsr_video_x4_upscale.json` next to the script and run `build_exe.bat`.
-The result is `dist\RelayVSR_Batch_Upscaler.exe`. The workflow is embedded in the exe;
-a copy placed next to the exe takes priority. If antivirus software flags the one-file
-build, replace `--onefile` with `--onedir` in `build_exe.bat`.
