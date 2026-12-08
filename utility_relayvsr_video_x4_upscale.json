@@ -6,9 +6,7 @@
     },
     "class_type": "LoadVideo",
     "_meta": {
-      "title": "Video Yükle",
-      "cnr_id": "comfy-core",
-      "ver": "0.46.0"
+      "title": "Video Yükle"
     }
   },
   "106": {
@@ -24,9 +22,7 @@
     },
     "class_type": "SaveVideo",
     "_meta": {
-      "title": "Videoyu Kaydet",
-      "cnr_id": "comfy-core",
-      "ver": "0.46.0"
+      "title": "Videoyu Kaydet"
     }
   },
   "202": {
@@ -37,9 +33,7 @@
     },
     "class_type": "Video Slice",
     "_meta": {
-      "title": "Video Dilimle",
-      "cnr_id": "comfy-core",
-      "ver": "0.46.0"
+      "title": "Video Dilimle"
     }
   },
   "108:4": {
@@ -49,9 +43,7 @@
     },
     "class_type": "UNETLoader",
     "_meta": {
-      "title": "Difüzyon Modeli Yükle",
-      "cnr_id": "comfy-core",
-      "ver": "0.46.0"
+      "title": "Difüzyon Modeli Yükle"
     }
   },
   "108:5": {
@@ -67,9 +59,7 @@
     },
     "class_type": "RelayVSRConditioning",
     "_meta": {
-      "title": "RelayVSRConditioning",
-      "cnr_id": "comfy-core",
-      "ver": "0.46.0"
+      "title": "RelayVSRConditioning"
     }
   },
   "108:7": {
@@ -78,9 +68,7 @@
     },
     "class_type": "VAELoader",
     "_meta": {
-      "title": "VAE Yükle",
-      "cnr_id": "comfy-core",
-      "ver": "0.46.0"
+      "title": "VAE Yükle"
     }
   },
   "108:6": {
@@ -110,9 +98,7 @@
     },
     "class_type": "KSampler",
     "_meta": {
-      "title": "KSampler",
-      "cnr_id": "comfy-core",
-      "ver": "0.46.0"
+      "title": "KSampler"
     }
   },
   "108:2": {
@@ -124,9 +110,7 @@
     },
     "class_type": "GetVideoComponents",
     "_meta": {
-      "title": "Video Bileşenlerini Al",
-      "cnr_id": "comfy-core",
-      "ver": "0.46.0"
+      "title": "Video Bileşenlerini Al"
     }
   },
   "108:104": {
@@ -147,9 +131,7 @@
     },
     "class_type": "VSRDecode",
     "_meta": {
-      "title": "VSR Kod Çözme",
-      "cnr_id": "comfy-core",
-      "ver": "0.46.0"
+      "title": "VSR Kod Çözme"
     }
   },
   "108:105": {
@@ -173,9 +155,7 @@
     },
     "class_type": "CreateVideo",
     "_meta": {
-      "title": "Video Oluştur",
-      "cnr_id": "comfy-core",
-      "ver": "0.46.0"
+      "title": "Video Oluştur"
     }
   }
 }
