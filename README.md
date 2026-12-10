@@ -23,7 +23,8 @@ the app), it resumes where it left off.
 - Python 3.8+ (not needed if you use the prebuilt `.exe`)
 - [ffmpeg](https://ffmpeg.org/download.html) in your `PATH`, **or** `ffmpeg.exe` placed next to the program
 - A running ComfyUI with the RelayVSR custom nodes and models installed
-- `pip install requests` (and optionally `tkinterdnd2` for drag & drop)
+- `pip install requests numpy` (and optionally `tkinterdnd2` for drag & drop)
+- `ffprobe` (ships with ffmpeg) must also be available
 
 ## Usage
 
@@ -71,8 +72,29 @@ memory than an 8 GB GPU has. Tips:
 - Use shorter chunks (2-5 s), especially for 50/60 fps videos
 - Restart ComfyUI and close other GPU-heavy apps before a long run
 
+## Smooth transitions between chunks (overlap)
+
+Each chunk is processed independently by the model, so textures/grain can differ slightly
+at chunk borders. To hide this, every chunk also contains `Overlap (s)` seconds of the
+previous chunk. When merging, the overlapping frames are cross-faded (linear ramp from the
+old chunk to the new one) instead of being hard-cut. Default overlap is 0.5 s; try 1 s if you
+still see a change. Cost: chunks are `overlap` longer, so use slightly shorter chunk lengths
+if VRAM is tight.
+
+### Scene-cut aware splitting
+
+Before splitting, the video is scanned once for scene cuts (`Scene cut threshold`, default
+0.3; set 0 to turn it off). Whenever a cut falls inside the allowed chunk length, the chunk
+ends exactly on that cut - no overlap or cross-fade is needed there because the next frame
+belongs to a different shot. Where no cut is available, the chunk ends at the chunk length and
+the overlap cross-fade is used. Chunk length is therefore a *maximum*; chunks can be shorter.
+On very damaged film, flicker may cause false cuts (harmless) or missed ones - lower the
+threshold (e.g. 0.2) to detect more, raise it to detect fewer.
+
+Chunks are now cut frame-accurately and re-encoded near-lossless (CRF 8); the final video is
+re-encoded once (CRF 12) with the original audio copied from the source. Work folders created
+by older versions are not compatible - delete them first.
+
 ## Notes
 
-- Splitting uses `-c copy` (no re-encoding), so cuts happen at keyframes and chunk
-  lengths are approximate.
 - Progress inside a chunk is an estimate based on the previous chunks' duration.

@@ -1,12 +1,14 @@
 """
 RelayVSR Batch Upscaler - a small GUI around ComfyUI
 
-- Splits a video into chunks (ffmpeg)
+- Splits a video into chunks (ffmpeg, frame accurate)
+- Every chunk also contains a few frames of the PREVIOUS chunk (overlap)
 - Sends the chunks to a running ComfyUI instance one by one
-- Downloads the results and merges them into a single video
+- Downloads the results and merges them with a cross-fade over the overlap,
+  so the transition between chunks is smooth instead of a hard cut
 - Saves progress in state.json so an interrupted job can be resumed
 
-Requirements: Python 3.8+, requests, ffmpeg (in PATH or next to this script/exe)
+Requirements: Python 3.8+, requests, numpy, ffmpeg + ffprobe (in PATH or next to this script/exe)
 Optional    : tkinterdnd2  ->  drag & drop a video onto the window
 """
 import copy
@@ -19,9 +21,11 @@ import subprocess
 import sys
 import threading
 import time
+from fractions import Fraction
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+import numpy as np
 import requests
 
 try:
@@ -49,7 +53,13 @@ DEFAULTS = {
     "workflow": os.path.join(BASE, WF_NAME) if os.path.isfile(os.path.join(BASE, WF_NAME))
     else os.path.join(BUNDLE, WF_NAME),
     "chunk_sec": 10,
+    "overlap_sec": 0.5,
+    "scene_thresh": 0.3,
 }
+
+STATE_VERSION = 2
+CHUNK_CRF = 8     # near-lossless intermediate chunks sent to ComfyUI (lower = better/bigger)
+FINAL_CRF = 12    # quality of the final merged video
 
 
 class Stop(Exception):
@@ -131,15 +141,21 @@ class Worker:
         if os.path.exists(self.state_path):
             with open(self.state_path, encoding="utf-8") as f:
                 self.state = json.load(f)
+            if self.state.get("version") != STATE_VERSION:
+                raise RuntimeError(f"'{os.path.basename(self.work)}' was created by an older version "
+                                   "(no overlap support). Delete that folder and start again.")
             self.log("Previous job found, resuming.")
             any_done = any(c["status"] == "done" for c in self.state["chunks"].values())
-            if self.state.get("chunk_sec") != self.cfg["chunk_sec"]:
+            changed = (self.state.get("chunk_sec") != self.cfg["chunk_sec"]
+                       or self.state.get("overlap_sec") != self.cfg["overlap_sec"]
+                       or self.state.get("scene_thresh") != self.cfg["scene_thresh"])
+            if changed:
                 if any_done:
-                    self.log(f"Note: saved chunk length is {self.state.get('chunk_sec')} s and some "
-                             f"chunks are finished, so it is kept. Delete '{os.path.basename(self.work)}' "
-                             "to start over with a new length.")
+                    self.log("Note: chunk/overlap length differs from the saved job and some chunks are "
+                             f"finished, so the saved values are kept. Delete '{os.path.basename(self.work)}' "
+                             "to start over with new values.")
                 else:
-                    self.log("Chunk length changed, splitting the video again.")
+                    self.log("Chunk/overlap length changed, splitting the video again.")
                     self.state = self._new_state()
                     self.save_state()
         else:
@@ -175,27 +191,147 @@ class Worker:
         self.q.put(("done", True))
 
     def _new_state(self):
-        return {"video": self.video, "chunk_sec": self.cfg["chunk_sec"],
+        return {"version": STATE_VERSION, "video": self.video,
+                "chunk_sec": self.cfg["chunk_sec"], "overlap_sec": self.cfg["overlap_sec"],
+                "scene_thresh": self.cfg["scene_thresh"],
                 "split_done": False, "chunks": {}, "merged": False}
+
+    # ---------- ffprobe ----------
+    def probe_video(self, path, count=False):
+        cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0"]
+        if count:
+            cmd.append("-count_packets")
+        cmd += ["-show_entries",
+                "stream=width,height,avg_frame_rate,r_frame_rate,nb_read_packets,"
+                "color_space,color_range,color_primaries,color_transfer",
+                "-of", "json", path]
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", creationflags=NOWIN)
+        if p.returncode != 0 or not json.loads(p.stdout or "{}").get("streams"):
+            raise RuntimeError(f"ffprobe error ({os.path.basename(path)}):\n{p.stderr[-500:]}")
+        st = json.loads(p.stdout)["streams"][0]
+
+        def fr(x):
+            try:
+                f = Fraction(x)
+                return f if f > 0 else None
+            except (ValueError, ZeroDivisionError, TypeError):
+                return None
+        fps = fr(st.get("avg_frame_rate")) or fr(st.get("r_frame_rate"))
+        if not fps:
+            raise RuntimeError("Could not read the frame rate of the video.")
+        info = {"width": int(st["width"]), "height": int(st["height"]), "fps": fps,
+                "frames": int(st["nb_read_packets"]) if count and st.get("nb_read_packets") else None}
+        for k in ("color_space", "color_range", "color_primaries", "color_transfer"):
+            info[k] = st.get(k)
+        return info
+
+    def video_offsets(self, path):
+        """(pts of the first video frame, container start_time) in seconds"""
+        try:
+            p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                "-read_intervals", "%+#1",
+                                "-show_entries", "frame=pts_time,best_effort_timestamp_time:format=start_time",
+                                "-of", "json", path],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", creationflags=NOWIN)
+            j = json.loads(p.stdout)
+            fr = j["frames"][0]
+            first = float(fr.get("pts_time") or fr.get("best_effort_timestamp_time"))
+            start = float(j.get("format", {}).get("start_time") or 0.0)
+            return first, start
+        except Exception:
+            return 0.0, 0.0
+
+    def detect_cuts(self, fps, total, first_pts, thresh):
+        """Frame numbers (first frame of the new shot) where a scene cut occurs."""
+        self.log(f"Detecting scene cuts (threshold {thresh}); this reads the whole video once...")
+        p = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", self.video, "-map", "0:v:0", "-an",
+                            "-vf", f"scale=320:-2,select='gt(scene,{thresh})',showinfo",
+                            "-f", "null", "-"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           creationflags=NOWIN)
+        if p.returncode != 0:
+            raise RuntimeError(f"Scene detection failed:\n{p.stderr[-500:]}")
+        cuts = set()
+        for m in re.finditer(r"pts_time:\s*(-?[0-9.]+)", p.stderr):
+            f = int(round((float(m.group(1)) - first_pts) * float(fps)))
+            if 0 < f < total:
+                cuts.add(f)
+        return sorted(cuts)
 
     # ---------- splitting ----------
     def split(self):
-        self.log("Splitting video...")
-        self.progress(0, "Splitting...")
+        """Frame-accurate split. Chunk i covers frames [start-overlap, end) of the source:
+        its first `head` frames are shared with the end of chunk i-1."""
+        self.log("Analyzing video...")
+        self.progress(0, "Analyzing...")
+        info = self.probe_video(self.video, count=True)
+        fps, total = info["fps"], info["frames"]
+        if not total:
+            raise RuntimeError("Could not determine the number of frames.")
+        L = max(1, int(round(self.cfg["chunk_sec"] * float(fps))))
+        O = int(round(self.cfg["overlap_sec"] * float(fps)))
+        O = max(0, min(O, L - 1))
+        first_pts, fmt_start = self.video_offsets(self.video)
+        thresh = float(self.cfg.get("scene_thresh", 0) or 0)
+        cuts = self.detect_cuts(fps, total, first_pts, thresh) if thresh > 0 else []
+        if thresh > 0:
+            self.log(f"{len(cuts)} scene cuts found.")
+        # Choose chunk starts. A chunk is at most L frames and at least m frames.
+        # Prefer ending a chunk exactly at a scene cut (no overlap needed there);
+        # otherwise cut at L frames and use overlap + cross-fade.
+        m = max(1, L // 2)
+        starts, softs = [0], [False]
+        s_cur = 0
+        while total - s_cur > L:
+            cand = [c for c in cuts if s_cur + m <= c <= s_cur + L and total - c >= m]
+            if cand:
+                nxt, soft = max(cand), False
+            else:
+                nxt, soft = s_cur + L, True
+                if total - nxt < m:
+                    nxt = total - m
+            starts.append(nxt)
+            softs.append(soft)
+            s_cur = nxt
+        n_cut = softs.count(False) - 1
+        self.log(f"{total} frames @ {float(fps):.3f} fps -> max {L} frames per chunk, overlap {O} frames. "
+                 f"{len(starts)} chunks: {n_cut} boundaries on scene cuts, "
+                 f"{len(starts) - 1 - n_cut} with cross-fade.")
+
         if os.path.isdir(self.parts_dir):
             shutil.rmtree(self.parts_dir)
         os.makedirs(self.parts_dir)
-        self.run_cmd([
-            "ffmpeg", "-y", "-i", self.video, "-map", "0:v", "-map", "0:a?",
-            "-c", "copy", "-f", "segment", "-segment_time", str(self.cfg["chunk_sec"]),
-            "-reset_timestamps", "1", os.path.join(self.parts_dir, "part_%04d.mp4")])
-        files = sorted(f for f in os.listdir(self.parts_dir) if f.endswith(".mp4"))
-        if not files:
-            raise RuntimeError("No chunks were created.")
-        self.state["chunks"] = {f: {"status": "pending", "prompt_id": None} for f in files}
+        chunks = {}
+        for i, s0 in enumerate(starts):
+            self.check_stop()
+            e0 = starts[i + 1] if i + 1 < len(starts) else total
+            a0 = max(0, s0 - O) if softs[i] else s0
+            n = e0 - a0
+            name = f"part_{i:04d}.mp4"
+            out = os.path.join(self.parts_dir, name)
+            # start half a frame early so the seek lands exactly on frame a0
+            ss = max(0.0, (first_pts - fmt_start) + float((a0 - Fraction(1, 2)) / fps))
+            self.run_cmd(["ffmpeg", "-y", "-ss", f"{ss:.6f}", "-i", self.video,
+                          "-map", "0:v:0", "-an", "-frames:v", str(n),
+                          "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
+                          "-c:v", "libx264", "-crf", str(CHUNK_CRF), "-preset", "veryfast",
+                          "-pix_fmt", "yuv420p", out])
+            got = self.probe_video(out, count=True)["frames"]
+            if got != n:
+                raise RuntimeError(f"{name}: expected {n} frames but got {got}. "
+                                   "The source may have a variable frame rate.")
+            chunks[name] = {"status": "pending", "prompt_id": None,
+                            "start": s0, "end": e0, "head": s0 - a0}
+            self.progress((i + 1) / len(starts) * 0.02, f"Splitting {i + 1}/{len(starts)}")
+        self.state["chunks"] = chunks
+        self.state["fps"] = [fps.numerator, fps.denominator]
+        self.state["total_frames"] = total
+        self.state["cuts"] = cuts
         self.state["split_done"] = True
         self.save_state()
-        self.log(f"Created {len(files)} chunks: {self.parts_dir}")
+        self.log(f"Created {len(chunks)} chunks: {self.parts_dir}")
 
     # ---------- ComfyUI ----------
     def validate_workflow(self):
@@ -332,7 +468,15 @@ class Worker:
                 c["prompt_id"] = pid
                 self.save_state()
             if st == "done":
-                self.download_output(data, os.path.join(self.out_dir, name))
+                dest = os.path.join(self.out_dir, name)
+                self.download_output(data, dest)
+                expect = c["end"] - c["start"] + c["head"]
+                got = self.probe_video(dest, count=True)["frames"]
+                if got != expect:
+                    os.remove(dest)
+                    raise RuntimeError(f"{name}: ComfyUI returned {got} frames, expected {expect}. "
+                                       "Overlap blending needs identical frame counts; "
+                                       "try a different chunk/overlap length.")
                 c["status"] = "done"
                 c["v"] = 2
                 self.save_state()
@@ -362,17 +506,106 @@ class Worker:
         return txt
 
     # ---------- merging ----------
+    @staticmethod
+    def _mix(a, b, w):
+        """Cross-fade two raw yuv420p frames: (1-w)*a + w*b"""
+        x = np.frombuffer(a, np.uint8).astype(np.float32)
+        y = np.frombuffer(b, np.uint8).astype(np.float32)
+        return (x * (1.0 - w) + y * w + 0.5).astype(np.uint8).tobytes()
+
+    @staticmethod
+    def _frames(path, fsize):
+        p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0",
+                              "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NOWIN)
+        try:
+            while True:
+                buf = p.stdout.read(fsize)
+                if len(buf) < fsize:
+                    return
+                yield buf
+        finally:
+            p.stdout.close()
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
     def merge(self, names):
-        self.log("Merging chunks...")
+        self.log("Merging chunks with cross-fade over the overlap...")
         self.progress(0.96, "Merging...")
-        lst = os.path.join(self.work, "list.txt")
-        with open(lst, "w", encoding="utf-8") as f:
-            for n in names:
-                p = os.path.join(self.out_dir, n).replace("\\", "/").replace("'", r"'\''")
-                f.write(f"file '{p}'\n")
-        self.run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst,
-                      "-c", "copy", "-movflags", "+faststart", self.final])
-        os.remove(lst)
+        chunks = self.state["chunks"]
+        info = self.probe_video(os.path.join(self.out_dir, names[0]))
+        W, H = info["width"], info["height"]
+        fsize = W * H * 3 // 2
+        fps = Fraction(*self.state["fps"])
+        tmp = self.final + ".tmp.mp4"
+        enc = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+               "-s", f"{W}x{H}", "-framerate", str(fps), "-i", "-",
+               "-c:v", "libx264", "-crf", str(FINAL_CRF), "-preset", "medium", "-pix_fmt", "yuv420p"]
+        for key, opt in (("color_range", "-color_range"), ("color_space", "-colorspace"),
+                         ("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc")):
+            v = info.get(key)
+            if v and v not in ("unknown", "unspecified"):
+                enc += [opt, v]
+        enc.append(tmp)
+        logf = open(os.path.join(self.work, "merge_ffmpeg.log"), "w", encoding="utf-8")
+        proc = subprocess.Popen(enc, stdin=subprocess.PIPE, stderr=logf, creationflags=NOWIN)
+        try:
+            tail = []
+            for i, name in enumerate(names):
+                self.check_stop()
+                c = chunks[name]
+                head = c["head"]
+                tail_len = chunks[names[i + 1]]["head"] if i + 1 < len(names) else 0
+                n_body = (c["end"] - c["start"]) - tail_len
+                if len(tail) != head:
+                    raise RuntimeError(f"Internal error: overlap mismatch at {name}.")
+                gen = self._frames(os.path.join(self.out_dir, name), fsize)
+                try:
+                    for k in range(head):            # cross-fade zone
+                        f = next(gen, None)
+                        if f is None:
+                            raise RuntimeError(f"{name} is shorter than expected.")
+                        w = (k + 1) / (head + 1)
+                        proc.stdin.write(self._mix(tail[k], f, w))
+                    tail = []
+                    for k in range(n_body + tail_len):
+                        f = next(gen, None)
+                        if f is None:
+                            raise RuntimeError(f"{name} is shorter than expected.")
+                        if k < n_body:
+                            proc.stdin.write(f)
+                        else:
+                            tail.append(f)           # kept for the next chunk's cross-fade
+                finally:
+                    gen.close()
+                self.progress(0.96 + 0.035 * (i + 1) / len(names), f"Merging {i + 1}/{len(names)}")
+            proc.stdin.close()
+            if proc.wait() != 0:
+                raise RuntimeError("ffmpeg failed while encoding the merged video "
+                                   f"(see {os.path.join(self.work, 'merge_ffmpeg.log')}).")
+        except BaseException:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            proc.kill()
+            proc.wait()
+            logf.close()
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+        logf.close()
+
+        # add the original audio (if any)
+        self.progress(0.995, "Adding audio...")
+        mux = ["ffmpeg", "-y", "-i", tmp, "-i", self.video, "-map", "0:v:0", "-map", "1:a?",
+               "-c:v", "copy", "-movflags", "+faststart"]
+        try:
+            self.run_cmd(mux + ["-c:a", "copy", self.final])
+        except RuntimeError:
+            self.run_cmd(mux + ["-c:a", "aac", "-b:a", "256k", self.final])
+        os.remove(tmp)
         self.state["merged"] = True
         self.save_state()
 
@@ -381,7 +614,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("RelayVSR Batch Upscaler")
-        root.geometry("720x560")
+        root.geometry("720x600")
         self.cfg = load_cfg()
         self.q = queue.Queue()
         self.stop_evt = threading.Event()
@@ -396,11 +629,15 @@ class App:
         self.v_url = tk.StringVar(value=self.cfg["comfy_url"])
         self.v_wf = tk.StringVar(value=self.cfg["workflow"])
         self.v_sec = tk.StringVar(value=str(self.cfg["chunk_sec"]))
+        self.v_ovl = tk.StringVar(value=str(self.cfg["overlap_sec"]))
+        self.v_scn = tk.StringVar(value=str(self.cfg["scene_thresh"]))
 
         rows = [("Video", self.v_video, self.pick_video),
                 ("ComfyUI address", self.v_url, None),
                 ("Workflow (API .json)", self.v_wf, self.pick_wf),
-                ("Chunk length (s)", self.v_sec, None)]
+                ("Chunk length (s)", self.v_sec, None),
+                ("Overlap (s)", self.v_ovl, None),
+                ("Scene cut threshold (0 = off)", self.v_scn, None)]
         for r, (lbl, var, cmd) in enumerate(rows):
             ttk.Label(frm, text=lbl).grid(row=r, column=0, sticky="w", **pad)
             ttk.Entry(frm, textvariable=var).grid(row=r, column=1, sticky="ew", **pad)
@@ -408,20 +645,20 @@ class App:
                 ttk.Button(frm, text="Browse...", command=cmd).grid(row=r, column=2, **pad)
 
         bf = ttk.Frame(frm)
-        bf.grid(row=5, column=0, columnspan=3, pady=8)
+        bf.grid(row=6, column=0, columnspan=3, pady=8)
         self.btn_start = ttk.Button(bf, text="Start / Resume", command=self.start)
         self.btn_start.pack(side="left", padx=6)
         self.btn_stop = ttk.Button(bf, text="Stop", command=self.stop, state="disabled")
         self.btn_stop.pack(side="left", padx=6)
 
         self.pb = ttk.Progressbar(frm, maximum=100)
-        self.pb.grid(row=6, column=0, columnspan=3, sticky="ew", **pad)
+        self.pb.grid(row=7, column=0, columnspan=3, sticky="ew", **pad)
         self.lbl = ttk.Label(frm, text="Ready")
-        self.lbl.grid(row=7, column=0, columnspan=3, sticky="w", **pad)
+        self.lbl.grid(row=8, column=0, columnspan=3, sticky="w", **pad)
 
         self.txt = tk.Text(frm, height=14, state="disabled", wrap="word")
-        self.txt.grid(row=8, column=0, columnspan=3, sticky="nsew", **pad)
-        frm.rowconfigure(8, weight=1)
+        self.txt.grid(row=9, column=0, columnspan=3, sticky="nsew", **pad)
+        frm.rowconfigure(9, weight=1)
 
         if HAS_DND:
             root.drop_target_register(DND_FILES)
@@ -458,13 +695,25 @@ class App:
                 raise ValueError
         except ValueError:
             return messagebox.showerror("Error", "Chunk length must be a positive number.")
+        try:
+            ovl = float(self.v_ovl.get().replace(",", "."))
+            if ovl < 0:
+                raise ValueError
+        except ValueError:
+            return messagebox.showerror("Error", "Overlap must be 0 or a positive number (seconds).")
+        try:
+            scn = float(self.v_scn.get().replace(",", "."))
+            if not 0 <= scn < 1:
+                raise ValueError
+        except ValueError:
+            return messagebox.showerror("Error", "Scene threshold must be between 0 (off) and 1, e.g. 0.3.")
         if not os.path.isfile(self.v_wf.get().strip()):
             return messagebox.showerror("Error", "Workflow file not found.")
-        if not shutil.which("ffmpeg"):
-            return messagebox.showerror("Error", "ffmpeg was not found in PATH.")
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            return messagebox.showerror("Error", "ffmpeg / ffprobe was not found in PATH.")
 
         self.cfg.update(comfy_url=self.v_url.get().strip(),
-                        workflow=self.v_wf.get().strip(), chunk_sec=sec)
+                        workflow=self.v_wf.get().strip(), chunk_sec=sec, overlap_sec=ovl, scene_thresh=scn)
         save_cfg(self.cfg)
 
         self.stop_evt.clear()

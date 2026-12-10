@@ -1,2 +1,3 @@
 requests
+numpy
 tkinterdnd2   # optional: drag & drop support
