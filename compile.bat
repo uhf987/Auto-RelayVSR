@@ -45,6 +45,17 @@ if errorlevel 1 (
   )
 )
 
+rem --- Gereksinimler (exe'ye eklenebilmesi icin derlemeden once kurulu olmali) ---
+if exist "requirements.txt" (
+  echo Gereksinimler kuruluyor...
+  %PY% -m pip install -r requirements.txt
+  if errorlevel 1 (
+    echo Gereksinimler kurulamadi.
+    pause
+    exit /b 1
+  )
+)
+
 rem --- Ana dosya ---
 if not "%~1"=="" set "MAIN=%~1"
 if not defined MAIN if exist "main.py" set "MAIN=main.py"

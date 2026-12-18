@@ -22,11 +22,34 @@ import sys
 import threading
 import time
 from fractions import Fraction
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
 
-import numpy as np
-import requests
+FROZEN = getattr(sys, "frozen", False) or "__compiled__" in globals()
+BASE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
+
+
+def _fatal(err):
+    """Show/save a startup error even when the exe has no console."""
+    try:
+        with open(os.path.join(BASE, "crash.log"), "w", encoding="utf-8") as f:
+            f.write(err)
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, err[-1500:], "RelayVSR - startup error", 0x10)
+    except Exception:
+        print(err, file=sys.stderr)
+
+
+try:
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+    import numpy as np
+    import requests
+except Exception:
+    import traceback
+    _fatal("Import failed:\n" + traceback.format_exc())
+    sys.exit(1)
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -34,9 +57,6 @@ try:
 except Exception:
     HAS_DND = False
 
-FROZEN = getattr(sys, "frozen", False)
-# Folder of the exe (when frozen) or of this script
-BASE = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
 BUNDLE = getattr(sys, "_MEIPASS", BASE)  # files embedded into the exe
 WF_NAME = "utility_relayvsr_video_x4_upscale.json"
 
@@ -314,7 +334,12 @@ class Worker:
             # start half a frame early so the seek lands exactly on frame a0
             ss = max(0.0, (first_pts - fmt_start) + float((a0 - Fraction(1, 2)) / fps))
             self.run_cmd(["ffmpeg", "-y", "-ss", f"{ss:.6f}", "-i", self.video,
-                          "-map", "0:v:0", "-an", "-frames:v", str(n),
+                          "-map", "0:v:0", "-an", "-sn", "-dn",
+                          # drop chapters/metadata: otherwise the source's chapter track
+                          # (full video length) is copied into every chunk and the chunk
+                          # shows the whole video's duration
+                          "-map_chapters", "-1", "-map_metadata", "-1",
+                          "-frames:v", str(n),
                           "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
                           "-c:v", "libx264", "-crf", str(CHUNK_CRF), "-preset", "veryfast",
                           "-pix_fmt", "yuv420p", out])
@@ -600,6 +625,7 @@ class Worker:
         # add the original audio (if any)
         self.progress(0.995, "Adding audio...")
         mux = ["ffmpeg", "-y", "-i", tmp, "-i", self.video, "-map", "0:v:0", "-map", "1:a?",
+               "-map_chapters", "-1", "-map_metadata", "-1",
                "-c:v", "copy", "-movflags", "+faststart"]
         try:
             self.run_cmd(mux + ["-c:a", "copy", self.final])
@@ -773,13 +799,4 @@ if __name__ == "__main__":
         root.mainloop()
     except Exception:
         import traceback
-        err = traceback.format_exc()
-        try:
-            with open(os.path.join(BASE, "crash.log"), "w", encoding="utf-8") as f:
-                f.write(err)
-        except Exception:
-            pass
-        try:
-            messagebox.showerror("Error", err[-1500:])
-        except Exception:
-            pass
+        _fatal(traceback.format_exc())
