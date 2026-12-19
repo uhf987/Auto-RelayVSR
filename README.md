@@ -106,6 +106,13 @@ is used for the final video, and the step is skipped on resume. Other values (CR
 sharpening, fps) can be changed in `relayvsr_gui_config.json` (`pre_crf`, `pre_preset`,
 `pre_cas`, `pre_fps`; fps `0` = keep source).
 
+## Supported input formats
+
+The file dialog lists mp4, mov, mkv, webm, avi, ts, m2ts, mts, mpg, mpeg, vob, m4v, wmv, flv and 3gp
+(anything ffmpeg can read works; use the *All files* filter or drag & drop for others). Splitting is
+verified frame-accurate for .ts/.mpg too; if a fast seek is not exact for a file, the tool
+automatically falls back to a slower exact method.
+
 ## Notes
 
 - Progress inside a chunk is an estimate based on the previous chunks' duration.

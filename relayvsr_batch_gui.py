@@ -66,6 +66,9 @@ if os.path.isfile(os.path.join(BASE, "ffmpeg.exe")):
 
 CONFIG_FILE = os.path.join(BASE, "relayvsr_gui_config.json")
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".webm", ".avi")
+# formats accepted as input (ffmpeg reads them all); VIDEO_EXT is for ComfyUI outputs
+SRC_EXT = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".ts", ".m2ts", ".mts", ".mpg", ".mpeg",
+           ".vob", ".m4v", ".wmv", ".flv", ".3gp")
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 DEFAULTS = {
@@ -351,6 +354,18 @@ class Worker:
         except Exception:
             return 0.0, 0.0
 
+    def first_frame_time(self, path):
+        """pts of the first frame as ffmpeg's filters see it (differs from container offsets,
+        e.g. in .ts/.mpg files). Seeking and scene-cut times must use this same timeline."""
+        try:
+            p = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-map", "0:v:0",
+                                "-an", "-frames:v", "1", "-vf", "showinfo", "-f", "null", "-"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               creationflags=NOWIN)
+            return float(re.search(r"pts_time:\s*(-?[0-9.]+)", p.stderr).group(1))
+        except Exception:
+            return 0.0
+
     def detect_cuts(self, fps, total, first_pts, thresh):
         """Frame numbers (first frame of the new shot) where a scene cut occurs."""
         self.log(f"Detecting scene cuts (threshold {thresh}); this reads the whole video once...")
@@ -381,7 +396,7 @@ class Worker:
         L = max(1, int(round(self.cfg["chunk_sec"] * float(fps))))
         O = int(round(self.cfg["overlap_sec"] * float(fps)))
         O = max(0, min(O, L - 1))
-        first_pts, fmt_start = self.video_offsets(self.proc_video)
+        first_pts = self.first_frame_time(self.proc_video)
         thresh = float(self.cfg.get("scene_thresh", 0) or 0)
         cuts = self.detect_cuts(fps, total, first_pts, thresh) if thresh > 0 else []
         if thresh > 0:
@@ -419,19 +434,48 @@ class Worker:
             n = e0 - a0
             name = f"part_{i:04d}.mp4"
             out = os.path.join(self.parts_dir, name)
-            # start half a frame early so the seek lands exactly on frame a0
-            ss = max(0.0, (first_pts - fmt_start) + float((a0 - Fraction(1, 2)) / fps))
-            self.run_cmd(["ffmpeg", "-y", "-ss", f"{ss:.6f}", "-i", self.proc_video,
-                          "-map", "0:v:0", "-an", "-sn", "-dn",
-                          # drop chapters/metadata: otherwise the source's chapter track
-                          # (full video length) is copied into every chunk and the chunk
-                          # shows the whole video's duration
-                          "-map_chapters", "-1", "-map_metadata", "-1",
-                          "-frames:v", str(n),
-                          "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2",
-                          "-c:v", "libx264", "-crf", str(CHUNK_CRF), "-preset", "veryfast",
-                          "-pix_fmt", "yuv420p", out])
-            got = self.probe_video(out, count=True)["frames"]
+            ffps = float(fps)
+            t_sel = first_pts + (a0 - 0.5) / ffps      # keep frames at/after this time
+            t_first = first_pts + a0 / ffps             # time frame a0 must have
+
+            def cut(fast):
+                if fast:
+                    # coarse seek 1.5 s early, then drop frames by timestamp
+                    seek = ["-ss", f"{max(0.0, a0 / ffps - 1.5):.6f}", "-i", self.proc_video]
+                    sel = f"select=gte(t\\,{t_sel:.6f}),showinfo,"
+                else:
+                    # exact: decode from the start and pick by frame number
+                    seek = ["-i", self.proc_video]
+                    sel = f"select=gte(n\\,{a0}),"
+                p = subprocess.run(
+                    ["ffmpeg", "-hide_banner", "-nostats", "-y"] + seek + [
+                     "-map", "0:v:0", "-an", "-sn", "-dn",
+                     # drop chapters/metadata: otherwise the source's chapter track
+                     # (full video length) is copied into every chunk and the chunk
+                     # shows the whole video's duration
+                     "-map_chapters", "-1", "-map_metadata", "-1",
+                     "-frames:v", str(n),
+                     "-vf", sel + f"setpts=N/{ffps:.6f}/TB,crop=trunc(iw/2)*2:trunc(ih/2)*2",
+                     "-c:v", "libx264", "-crf", str(CHUNK_CRF), "-preset", "veryfast",
+                     "-pix_fmt", "yuv420p", out],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    creationflags=NOWIN)
+                if p.returncode != 0:
+                    raise RuntimeError(f"ffmpeg error:\n{p.stderr[-800:]}")
+                if fast:
+                    m = re.search(r"pts_time:\s*(-?[0-9.]+)", p.stderr)
+                    # the first kept frame must be exactly frame a0, otherwise the seek missed
+                    if not m or abs(float(m.group(1)) - t_first) > 0.25 / ffps:
+                        return None
+                try:
+                    return self.probe_video(out, count=True)["frames"]
+                except RuntimeError:
+                    return None
+            # fast seek first; some sources (e.g. .ts with very few keyframes) give an
+            # empty/misaligned result, then fall back to the slower but exact method
+            got = cut(True)
+            if got != n:
+                got = cut(False)
             if got != n:
                 raise RuntimeError(f"{name}: expected {n} frames but got {got}. "
                                    "The source may have a variable frame rate.")
@@ -810,7 +854,8 @@ class App:
         self.poll()
 
     def pick_video(self):
-        p = filedialog.askopenfilename(filetypes=[("Video", "*.mp4 *.mov *.mkv *.webm *.avi")])
+        p = filedialog.askopenfilename(filetypes=[("Video", " ".join("*" + e for e in SRC_EXT)),
+                                                  ("All files", "*.*")])
         if p:
             self.v_video.set(p)
 
