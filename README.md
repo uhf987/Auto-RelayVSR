@@ -95,6 +95,17 @@ Chunks are now cut frame-accurately and re-encoded near-lossless (CRF 8); the fi
 re-encoded once (CRF 12) with the original audio copied from the source. Work folders created
 by older versions are not compatible - delete them first.
 
+## Downscale first (optional)
+
+Tick **Downscale first (convert_480p)** in the window to shrink the video before it is split
+and upscaled (same ffmpeg settings as `convert_480p.bat`: Lanczos scale, CAS sharpen 0.4,
+25 fps, x264 CRF 10 / slow). Width x Height default to 854x480; set width to `0` to keep the
+aspect ratio automatically. A drop-down offers presets: 16:9 854x480 and, for 4:3 sources,
+736x552 (same pixel count as 854x480, so similar VRAM use), 640x480 (lighter) and 768x576 (heavier). The smaller copy is saved in `<name>_work/pre/`, the original audio
+is used for the final video, and the step is skipped on resume. Other values (CRF, preset,
+sharpening, fps) can be changed in `relayvsr_gui_config.json` (`pre_crf`, `pre_preset`,
+`pre_cas`, `pre_fps`; fps `0` = keep source).
+
 ## Notes
 
 - Progress inside a chunk is an estimate based on the previous chunks' duration.

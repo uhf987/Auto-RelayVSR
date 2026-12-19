@@ -75,6 +75,14 @@ DEFAULTS = {
     "chunk_sec": 10,
     "overlap_sec": 0.5,
     "scene_thresh": 0.3,
+    # optional pre-step: downscale the video first (same settings as convert_480p.bat)
+    "pre480": False,
+    "pre_w": 854,        # 0 = automatic width (keeps aspect ratio)
+    "pre_h": 480,
+    "pre_crf": 10,       # lower = better quality (0 = lossless)
+    "pre_preset": "slow",
+    "pre_cas": 0.4,      # sharpening (0 = off)
+    "pre_fps": 25,       # 0 = keep the source frame rate
 }
 
 STATE_VERSION = 2
@@ -116,6 +124,8 @@ class Worker:
         self.out_dir = os.path.join(self.work, "output")
         self.state_path = os.path.join(self.work, "state.json")
         self.final = os.path.join(vdir, f"{self.stem}_upscaled.mp4")
+        self.pre_dir = os.path.join(self.work, "pre")
+        self.proc_video = video   # the file that is actually split (original or downscaled copy)
         self.comfy = cfg["comfy_url"].rstrip("/")
         self.durations = []
         self.save_ids = set()
@@ -168,7 +178,8 @@ class Worker:
             any_done = any(c["status"] == "done" for c in self.state["chunks"].values())
             changed = (self.state.get("chunk_sec") != self.cfg["chunk_sec"]
                        or self.state.get("overlap_sec") != self.cfg["overlap_sec"]
-                       or self.state.get("scene_thresh") != self.cfg["scene_thresh"])
+                       or self.state.get("scene_thresh") != self.cfg["scene_thresh"]
+                       or self.state.get("pre") != self._pre_cfg())
             if changed:
                 if any_done:
                     self.log("Note: chunk/overlap length differs from the saved job and some chunks are "
@@ -185,6 +196,14 @@ class Worker:
         with open(self.cfg["workflow"], encoding="utf-8") as f:
             self.wf_template = json.load(f)
         self.validate_workflow()
+
+        # 0) optional: downscale the source first
+        self.pre = self.state.get("pre")
+        if self.pre:
+            self.pre_file = os.path.join(self.pre_dir, f"{self.stem}_{self.pre[1]}p.mp4")
+            if not (self.state.get("pre_done") and os.path.exists(self.pre_file)):
+                self.downscale()
+            self.proc_video = self.pre_file
 
         # 1) split
         if not self.state["split_done"]:
@@ -214,7 +233,76 @@ class Worker:
         return {"version": STATE_VERSION, "video": self.video,
                 "chunk_sec": self.cfg["chunk_sec"], "overlap_sec": self.cfg["overlap_sec"],
                 "scene_thresh": self.cfg["scene_thresh"],
+                "pre": self._pre_cfg(), "pre_done": False,
                 "split_done": False, "chunks": {}, "merged": False}
+
+    # ---------- optional downscale (same as convert_480p.bat) ----------
+    def _pre_cfg(self):
+        """None when the downscale step is off, else [w, h, crf, preset, cas, fps]."""
+        c = self.cfg
+        if not c.get("pre480"):
+            return None
+        return [int(c["pre_w"]), int(c["pre_h"]), int(c["pre_crf"]), str(c["pre_preset"]),
+                float(c["pre_cas"]), float(c["pre_fps"])]
+
+    def downscale(self):
+        w, h, crf, preset, cas, fps = self.pre
+        os.makedirs(self.pre_dir, exist_ok=True)
+        out = self.pre_file
+        tmp = out + ".part.mp4"
+        vf = [f"scale={w if w > 0 else -2}:{h}:flags=lanczos+accurate_rnd+full_chroma_int"]
+        if cas > 0:
+            vf.append(f"cas={cas:g}")
+        vf.append("setsar=1")
+        if fps > 0:
+            vf.append(f"fps={fps:g}")
+        vf.append("format=yuv420p")
+        self.log(f"Downscaling to {'auto' if w <= 0 else w}x{h} (CRF {crf}, preset {preset}, "
+                 f"sharpen {cas:g}) before upscaling...")
+        self.progress(0, "Downscaling...")
+        dur = 0.0
+        try:
+            p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "default=nw=1:nk=1", self.video], capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", creationflags=NOWIN)
+            dur = float(p.stdout.strip())
+        except Exception:
+            pass
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
+               "-y", "-i", self.video, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+               "-vf", ",".join(vf),
+               "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+               "-c:a", "aac", "-b:a", "192k", tmp]
+        logp = os.path.join(self.work, "downscale_ffmpeg.log")
+        with open(logp, "w", encoding="utf-8") as logf:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=logf, text=True, encoding="utf-8", errors="replace",
+                                    creationflags=NOWIN)
+            try:
+                for line in proc.stdout:
+                    self.check_stop()
+                    if dur > 0 and line.startswith("out_time_us="):
+                        try:
+                            t = int(line.split("=", 1)[1]) / 1e6
+                        except ValueError:
+                            continue
+                        frac = max(0.0, min(1.0, t / dur))
+                        self.progress(frac, f"Downscaling: {int(frac * 100)}%")
+                proc.wait()
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                raise
+        if proc.returncode != 0:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise RuntimeError(f"Downscale failed (see {logp}).")
+        os.replace(tmp, out)
+        self.state["pre_done"] = True
+        self.save_state()
+        self.log(f"Downscaled copy: {out}")
 
     # ---------- ffprobe ----------
     def probe_video(self, path, count=False):
@@ -266,7 +354,7 @@ class Worker:
     def detect_cuts(self, fps, total, first_pts, thresh):
         """Frame numbers (first frame of the new shot) where a scene cut occurs."""
         self.log(f"Detecting scene cuts (threshold {thresh}); this reads the whole video once...")
-        p = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", self.video, "-map", "0:v:0", "-an",
+        p = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", self.proc_video, "-map", "0:v:0", "-an",
                             "-vf", f"scale=320:-2,select='gt(scene,{thresh})',showinfo",
                             "-f", "null", "-"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -286,14 +374,14 @@ class Worker:
         its first `head` frames are shared with the end of chunk i-1."""
         self.log("Analyzing video...")
         self.progress(0, "Analyzing...")
-        info = self.probe_video(self.video, count=True)
+        info = self.probe_video(self.proc_video, count=True)
         fps, total = info["fps"], info["frames"]
         if not total:
             raise RuntimeError("Could not determine the number of frames.")
         L = max(1, int(round(self.cfg["chunk_sec"] * float(fps))))
         O = int(round(self.cfg["overlap_sec"] * float(fps)))
         O = max(0, min(O, L - 1))
-        first_pts, fmt_start = self.video_offsets(self.video)
+        first_pts, fmt_start = self.video_offsets(self.proc_video)
         thresh = float(self.cfg.get("scene_thresh", 0) or 0)
         cuts = self.detect_cuts(fps, total, first_pts, thresh) if thresh > 0 else []
         if thresh > 0:
@@ -333,7 +421,7 @@ class Worker:
             out = os.path.join(self.parts_dir, name)
             # start half a frame early so the seek lands exactly on frame a0
             ss = max(0.0, (first_pts - fmt_start) + float((a0 - Fraction(1, 2)) / fps))
-            self.run_cmd(["ffmpeg", "-y", "-ss", f"{ss:.6f}", "-i", self.video,
+            self.run_cmd(["ffmpeg", "-y", "-ss", f"{ss:.6f}", "-i", self.proc_video,
                           "-map", "0:v:0", "-an", "-sn", "-dn",
                           # drop chapters/metadata: otherwise the source's chapter track
                           # (full video length) is copied into every chunk and the chunk
@@ -657,6 +745,9 @@ class App:
         self.v_sec = tk.StringVar(value=str(self.cfg["chunk_sec"]))
         self.v_ovl = tk.StringVar(value=str(self.cfg["overlap_sec"]))
         self.v_scn = tk.StringVar(value=str(self.cfg["scene_thresh"]))
+        self.v_pre = tk.BooleanVar(value=bool(self.cfg["pre480"]))
+        self.v_pre_w = tk.StringVar(value=str(self.cfg["pre_w"]))
+        self.v_pre_h = tk.StringVar(value=str(self.cfg["pre_h"]))
 
         rows = [("Video", self.v_video, self.pick_video),
                 ("ComfyUI address", self.v_url, None),
@@ -670,21 +761,44 @@ class App:
             if cmd:
                 ttk.Button(frm, text="Browse...", command=cmd).grid(row=r, column=2, **pad)
 
+        pf = ttk.Frame(frm)
+        pf.grid(row=6, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Checkbutton(pf, text="Downscale first (convert_480p):",
+                        variable=self.v_pre).pack(side="left")
+        presets = {"16:9  854x480": (854, 480), "4:3  736x552": (736, 552),
+                   "4:3  640x480 (lighter)": (640, 480), "4:3  768x576 (heavier)": (768, 576)}
+        cb = ttk.Combobox(pf, values=list(presets), state="readonly", width=22)
+        cb.pack(side="left", padx=(8, 2))
+        cur = (self.cfg["pre_w"], self.cfg["pre_h"])
+        for k, v in presets.items():
+            if v == cur:
+                cb.set(k)
+
+        def on_preset(_e=None):
+            w_, h_ = presets[cb.get()]
+            self.v_pre_w.set(str(w_))
+            self.v_pre_h.set(str(h_))
+        cb.bind("<<ComboboxSelected>>", on_preset)
+        ttk.Entry(pf, textvariable=self.v_pre_w, width=6).pack(side="left", padx=(8, 2))
+        ttk.Label(pf, text="x").pack(side="left")
+        ttk.Entry(pf, textvariable=self.v_pre_h, width=6).pack(side="left", padx=2)
+        ttk.Label(pf, text="(width 0 = auto)").pack(side="left", padx=6)
+
         bf = ttk.Frame(frm)
-        bf.grid(row=6, column=0, columnspan=3, pady=8)
+        bf.grid(row=7, column=0, columnspan=3, pady=8)
         self.btn_start = ttk.Button(bf, text="Start / Resume", command=self.start)
         self.btn_start.pack(side="left", padx=6)
         self.btn_stop = ttk.Button(bf, text="Stop", command=self.stop, state="disabled")
         self.btn_stop.pack(side="left", padx=6)
 
         self.pb = ttk.Progressbar(frm, maximum=100)
-        self.pb.grid(row=7, column=0, columnspan=3, sticky="ew", **pad)
+        self.pb.grid(row=8, column=0, columnspan=3, sticky="ew", **pad)
         self.lbl = ttk.Label(frm, text="Ready")
-        self.lbl.grid(row=8, column=0, columnspan=3, sticky="w", **pad)
+        self.lbl.grid(row=9, column=0, columnspan=3, sticky="w", **pad)
 
         self.txt = tk.Text(frm, height=14, state="disabled", wrap="word")
-        self.txt.grid(row=9, column=0, columnspan=3, sticky="nsew", **pad)
-        frm.rowconfigure(9, weight=1)
+        self.txt.grid(row=10, column=0, columnspan=3, sticky="nsew", **pad)
+        frm.rowconfigure(10, weight=1)
 
         if HAS_DND:
             root.drop_target_register(DND_FILES)
@@ -733,13 +847,21 @@ class App:
                 raise ValueError
         except ValueError:
             return messagebox.showerror("Error", "Scene threshold must be between 0 (off) and 1, e.g. 0.3.")
+        try:
+            pre_w, pre_h = int(self.v_pre_w.get()), int(self.v_pre_h.get())
+            if pre_h < 2 or pre_h % 2 or pre_w < 0 or pre_w % 2:
+                raise ValueError
+        except ValueError:
+            return messagebox.showerror("Error", "Downscale width/height must be even numbers "
+                                                 "(width 0 = automatic).")
         if not os.path.isfile(self.v_wf.get().strip()):
             return messagebox.showerror("Error", "Workflow file not found.")
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             return messagebox.showerror("Error", "ffmpeg / ffprobe was not found in PATH.")
 
         self.cfg.update(comfy_url=self.v_url.get().strip(),
-                        workflow=self.v_wf.get().strip(), chunk_sec=sec, overlap_sec=ovl, scene_thresh=scn)
+                        workflow=self.v_wf.get().strip(), chunk_sec=sec, overlap_sec=ovl, scene_thresh=scn,
+                        pre480=self.v_pre.get(), pre_w=pre_w, pre_h=pre_h)
         save_cfg(self.cfg)
 
         self.stop_evt.clear()
